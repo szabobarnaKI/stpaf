@@ -1,4 +1,4 @@
-*! stpaf 0.14.0  04nov2026
+*! stpaf 0.14.4  08dec2026
 *! Population attributable fraction after stcox (Cox / LWYY) with time-varying covariates.
 *! Influence-function (sandwich) confidence intervals, or an exact cluster jackknife (vce(jackknife)).
 *! 0.3.0: cluster() option; error for ghoshlin data without clusters
@@ -47,6 +47,14 @@
 *! 0.14.0: time: risk-set sums at the event times (observed and every counterfactual scenario)
 *!        and the information and cluster scores computed with vectorized bucket sums instead of
 *!        record loops; results equal 0.13.0 up to rounding
+*! 0.14.1: fix: weighted models without tied failure times use the Newton jackknife (stcox refitted
+*!        every cluster); an early error (e.g. one cluster) returns its own code, not rc 111
+*! 0.14.2: fix: after mi estimate, missing confidence limits (influence function) when the PAFs of the
+*!        imputations differ by rounding only
+*! 0.14.3: fix: after mi estimate with several scenarios (each, varlevels(), combined()), r(paf), r(se),
+*!        r(lb), r(ub) etc. were those of the last scenario, not of the joint scenario (r(table) was right)
+*! 0.14.4: after mi estimate, the error for variance methods that differ between imputations names the
+*!        cause (number of clusters below 100 in some imputations only, or a failed jackknife)
 
 program define stpaf, rclass
     version 15.0
@@ -120,8 +128,8 @@ program define stpaf, rclass
     local nt : word count `horizon'
     local tauvec = subinstr("`horizon'", " ", ",", .)
     // ties of the model: 0 breslow, 1 efron, 2 exactm/exactp (stored by stcox as e(ties)
-    // marginal/partial)
-    local tiemode = cond(inlist("`e(ties)'", "breslow", ""), 0, cond("`e(ties)'" == "efron", 1, 2))
+    // marginal/partial); without tied failure times stcox stores none: all methods = breslow
+    local tiemode = cond(inlist("`e(ties)'", "breslow", "none", ""), 0, cond("`e(ties)'" == "efron", 1, 2))
 
     // ------------------------------------------------- counterfactual scenario
     local nspec 0
@@ -654,11 +662,14 @@ program define stpaf, rclass
             `tiemode', "`VB'", "`IFT'", "`VP'", `ifchunk', "`NCH'")
     }
     local rc = _rc
-    if !`rc' & scalar(`CHK') > 1e-6 {
-        di as err "stpaf could not reproduce the linear predictor of stcox (max abs diff = " ///
-            %9.3g scalar(`CHK') ")"
-        di as err "the model probably contains terms that cannot be rebuilt from e(b)"
-        local rc 498
+    // nested: after an error CHK may not exist, and & evaluates both sides
+    if !`rc' {
+        if scalar(`CHK') > 1e-6 {
+            di as err "stpaf could not reproduce the linear predictor of stcox (max abs diff = " ///
+                %9.3g scalar(`CHK') ")"
+            di as err "the model probably contains terms that cannot be rebuilt from e(b)"
+            local rc 498
+        }
     }
     local ifties "breslow"
     // largest standardized partial-likelihood score at e(b) (Efron when IFT = 1, else Breslow)
@@ -1292,8 +1303,12 @@ program define _stpaf_mi, rclass
             if "`nodots'" == "" di
             di as err "the variance method differs between imputations (`vce0' in imputation" ///
                 " `mfirst', `r(vce)' in imputation `m');"
-            di as err "the default cluster jackknife probably failed in some imputations;" ///
-                " specify {bf:vce(if)} or {bf:vce(jackknife)}"
+            if (`G0' < 100) != (r(N_clust) < 100) {
+                di as err "the default depends on the number of clusters (jackknife below 100):" ///
+                    " `G0' in imputation `mfirst', " r(N_clust) " in imputation `m';"
+            }
+            else di as err "the default cluster jackknife failed in some imputations;"
+            di as err "specify {bf:vce(if)} or {bf:vce(jackknife)}"
             exit 498
         }
         local Gmin = min(`Gmin', r(N_clust))
@@ -1461,7 +1476,7 @@ program define _stpaf_mi, rclass
     }
 
     // --------------------------------------------------------------- returns
-    local last = `nr'
+    local last = `ntm'   // joint scenario (scenario 1), last horizon, as without mi
     return scalar paf     = `OUT'[`last', 3]
     return scalar se      = `OUT'[`last', 4]
     return scalar lb      = `OUT'[`last', 5]
@@ -3237,6 +3252,12 @@ real matrix _stpaf_rubin(real matrix Q, real matrix U, real scalar nuc)
             else {
                 r = (1 + 1/M)*b/ub
                 nul = (M - 1)*(1 + 1/r)^2
+                // rounding differences between the imputations only: as b = 0 (invttail() is
+                // missing for df > 2e17)
+                if (nul > 1e15) {
+                    r = 0
+                    nul = .
+                }
             }
             if (nuc < .) {
                 gam = (1 + 1/M)*b/t
